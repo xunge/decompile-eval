@@ -45,8 +45,8 @@ from .adapters import (
     OnlineAdapter, post_with_retries as _post_with_retries,
 )
 from .sandbox import EvalOutcome, evaluate_code_async, extract_c
-from .host_sandbox import evaluate_code_host_async
-from .exebench import evaluate_exebench_async, diff_io
+from .host_sandbox import evaluate_code_host_async, resolve_toolchain
+from .exebench import evaluate_exebench_async, evaluate_exebench_host_async, diff_io
 from .edit_sim import edit_similarity
 
 EXCLUDED = {'INFRA_ERROR', 'INFERENCE_ERROR', 'ORACLE_ERROR', 'INVALID_BENCHMARK'}
@@ -746,6 +746,7 @@ def _update_compiled(db, run_id: int, sample: dict, outcome: EvalOutcome,
         stage = 'ok' if outcome.compile_success else 'harness'
     cur = db.execute('''
             UPDATE results SET status=?, compile_success=?, source_compile_ok=?,
+                native_compile_ok=?, wrapper_compile_ok=?,
                 compile_stage=?, tests_passed=?, tests_total=?,
                 compile_log=?, run_log=?, error=?, compile_ms=?, test_ms=?, sandbox_ms=?,
                 latency_ms=?, cases_declared=?, cases_total=?, cases_passed=?,
@@ -754,7 +755,10 @@ def _update_compiled(db, run_id: int, sample: dict, outcome: EvalOutcome,
             WHERE run_id=? AND sample_id=? AND status='GENERATED'
         ''', (outcome.status,
               None if outcome.compile_success is None else int(outcome.compile_success),
-              None if source_ok is None else int(source_ok), stage,
+              None if source_ok is None else int(source_ok),
+              None if outcome.native_compile_success is None else int(outcome.native_compile_success),
+              None if outcome.wrapper_compile_success is None else int(outcome.wrapper_compile_success),
+              stage,
               outcome.tests_passed, outcome.tests_total,
               outcome.compile_log, outcome.run_log, outcome.error,
               outcome.compile_ms, outcome.test_ms, sandbox_ms, latency,
@@ -802,28 +806,71 @@ def _store_progress_final(run_id: int, status: str) -> None:
 # ---------------------------------------------------------------------------
 # Compile worker.
 # ---------------------------------------------------------------------------
-def _exebench_signature(sample: dict) -> str:
+def _exebench_signature(sample: dict, runtime: str = '') -> str:
     h = hashlib.sha256()
     for key in ('reference_source', 'dependencies', 'test_wrapper',
-                'tests_json', 'real_iospec', 'language', 'compiler', 'optimization'):
+                'tests_json', 'real_iospec', 'language', 'compiler', 'optimization',
+                'test_compiler', 'test_compiler_version', 'native_compiler_version',
+                'native_compiler_command', 'test_compiler_command',
+                'test_optimization', 'test_build_mode', 'test_config_json'):
         h.update(str(sample.get(key) or '').encode('utf-8'))
         h.update(b'\0')
+    h.update(b'io_compare_strict_v5_1:type_keys_lengths_float\0')
+    h.update(str(runtime or '').encode('utf-8'))
+    h.update(b'\0')
     return h.hexdigest()
 
 
-async def _ensure_exebench_oracle(sample: dict) -> bool:
-    signature = _exebench_signature(sample)
+def _toolchain_for(sample: dict, cfg: dict, *, wrapper: bool = False) -> dict:
+    key = 'wrapper_toolchain' if wrapper else 'toolchain'
+    requested = str(cfg.get(key) or 'auto')
+    if requested == 'auto':
+        requested = str(sample.get('test_compiler_command' if wrapper else 'native_compiler_command') or '')
+    if not requested:
+        family = str(sample.get('compiler') or 'gcc').lower()
+        requested = ('clang++' if family == 'clang' else 'g++') if wrapper else (
+            'clang' if family == 'clang' else 'gcc')
+    return resolve_toolchain(requested, kind='cxx' if wrapper else 'cc')
+
+
+async def _ensure_exebench_oracle(sample: dict, execution_mode: str = 'docker',
+                                  cfg: dict | None = None) -> bool:
+    actual_runtime = ''
+    native = wrapper = None
+    if execution_mode == 'host':
+        native = _toolchain_for(sample, cfg or {}, wrapper=False)
+        wrapper = _toolchain_for(sample, cfg or {}, wrapper=True)
+        actual_runtime = (f"host:{native['path']}:{native['version']}|"
+                          f"{wrapper['path']}:{wrapper['version']}")
+    else:
+        actual_runtime = 'docker:gcc:14:g++'
+    signature = _exebench_signature(sample, actual_runtime)
     if (sample.get('oracle_signature') == signature and
             sample.get('oracle_validated') in (1, -1)):
         return sample.get('oracle_validated') == 1
     tests = json.loads(sample['tests_json'])
-    outcome = await evaluate_exebench_async(
-        sample['reference_source'], sample['reference_source'],
-        sample.get('dependencies') or '', sample.get('test_wrapper') or '',
-        tests, function_signature=sample.get('function_signature') or '',
-        language=sample.get('language') or 'c',
-        compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
-        log_limit=LOG_LIMIT_BYTES)
+    if execution_mode == 'host':
+        outcome = await evaluate_exebench_host_async(
+            sample['reference_source'], sample['reference_source'],
+            sample.get('dependencies') or '', sample.get('test_wrapper') or '',
+            tests, native_compiler=native['path'], wrapper_compiler=wrapper['path'],
+            optimization=sample.get('optimization') or 'O0',
+            test_optimization=sample.get('test_optimization') or sample.get('optimization') or 'O0',
+            test_config=json.loads(sample.get('test_config_json') or '{}'),
+            language=sample.get('language') or 'c',
+            compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
+            log_limit=LOG_LIMIT_BYTES)
+    else:
+        outcome = await evaluate_exebench_async(
+            sample['reference_source'], sample['reference_source'],
+            sample.get('dependencies') or '', sample.get('test_wrapper') or '',
+            tests, function_signature=sample.get('function_signature') or '',
+            language=sample.get('language') or 'c',
+            compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
+            log_limit=LOG_LIMIT_BYTES,
+            optimization=sample.get('optimization') or 'O0',
+            test_optimization=sample.get('test_optimization') or sample.get('optimization') or 'O0',
+            test_config=json.loads(sample.get('test_config_json') or '{}'))
     valid = outcome.status == 'TEST_PASS'
     passed = int(outcome.tests_passed or 0)
     failed = max(0, len(tests) - passed)
@@ -843,18 +890,32 @@ async def _ensure_exebench_oracle(sample: dict) -> bool:
 async def _compile_one(run_id: int, sample: dict, prediction: str, inference_ms: int,
                        diagnostics: dict | None = None,
                        submitted_at: str = '', generated_at: str = '',
-                       execution_mode: str = 'docker') -> None:
+                       execution_mode: str = 'docker', cfg: dict | None = None) -> None:
     tests = json.loads(sample['tests_json'])
     info = (diagnostics or {}).get(sample['id']) or {'status': 'DISABLED', 'manifest': {}}
+    cfg = cfg or {}
     compile_started_at = now()
     started = time.perf_counter()
     try:
         if str(sample.get('test_protocol') or '').startswith('exebench'):
-            if not await _ensure_exebench_oracle(sample):
+            if not await _ensure_exebench_oracle(sample, execution_mode, cfg):
                 outcome = EvalOutcome(
                     'ORACLE_ERROR', False, 0, len(tests),
                     error=f'ExeBench reference Oracle failed: {sample.get("oracle_error") or "see sample oracle fields"}',
                     harness_mode='exebench', compile_stage='oracle')
+            elif execution_mode == 'host':
+                native = _toolchain_for(sample, cfg, wrapper=False)
+                wrapper = _toolchain_for(sample, cfg, wrapper=True)
+                outcome = await evaluate_exebench_host_async(
+                    prediction, sample['reference_source'],
+                    sample.get('dependencies') or '', sample.get('test_wrapper') or '',
+                    tests, native_compiler=native['path'], wrapper_compiler=wrapper['path'],
+                    optimization=sample.get('optimization') or 'O0',
+                    test_optimization=sample.get('test_optimization') or sample.get('optimization') or 'O0',
+                    test_config=json.loads(sample.get('test_config_json') or '{}'),
+                    language=sample.get('language') or 'c',
+                    compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
+                    log_limit=LOG_LIMIT_BYTES)
             else:
                 outcome = await evaluate_exebench_async(
                     prediction, sample['reference_source'],
@@ -862,12 +923,19 @@ async def _compile_one(run_id: int, sample: dict, prediction: str, inference_ms:
                     tests, function_signature=sample.get('function_signature') or '',
                     language=sample.get('language') or 'c',
                     compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
-                    log_limit=LOG_LIMIT_BYTES)
+                    log_limit=LOG_LIMIT_BYTES,
+                    optimization=sample.get('optimization') or 'O0',
+                    test_optimization=sample.get('test_optimization') or sample.get('optimization') or 'O0',
+                    test_config=json.loads(sample.get('test_config_json') or '{}'))
         elif execution_mode == 'host':
+            native = _toolchain_for(sample, cfg, wrapper=(sample.get('language') == 'cpp'))
             outcome = await evaluate_code_host_async(
                 prediction, sample['dependencies'], tests, language=sample['language'],
                 compile_timeout=COMPILE_TIMEOUT, test_timeout=TEST_TIMEOUT,
-                log_limit=LOG_LIMIT_BYTES, diagnostic=info.get('diagnostic'))
+                log_limit=LOG_LIMIT_BYTES, diagnostic=info.get('diagnostic'),
+                compiler=native['path'],
+                test_config=json.loads(sample.get('test_config_json') or '{}'),
+                optimization=sample.get('optimization') or 'O0')
         else:
             outcome = await evaluate_code_async(
                 prediction, sample['dependencies'], tests, language=sample['language'],
@@ -913,7 +981,7 @@ async def _compile_one(run_id: int, sample: dict, prediction: str, inference_ms:
 async def _compile_worker(run_id: int, queue: asyncio.Queue,
                           cancel_event: asyncio.Event,
                           diagnostics: dict | None = None,
-                          execution_mode: str = 'docker') -> None:
+                          execution_mode: str = 'docker', cfg: dict | None = None) -> None:
     while True:
         item = await queue.get()
         try:
@@ -924,7 +992,8 @@ async def _compile_worker(run_id: int, queue: asyncio.Queue,
             sample, prediction, inference_ms, submitted_at, generated_at = item
             _progress_patch(run_id, waiting_compile=-1, compiling=1)
             await _compile_one(run_id, sample, prediction, inference_ms, diagnostics,
-                               submitted_at, generated_at, execution_mode=execution_mode)
+                               submitted_at, generated_at, execution_mode=execution_mode,
+                               cfg=cfg)
         finally:
             queue.task_done()
 
@@ -1174,7 +1243,8 @@ async def _evaluate_run(run_id: int) -> None:
     for _ in range(compile_conc):
         compile_tasks.append(asyncio.create_task(
             _compile_worker(run_id, compile_queue, cancel_event, diagnostics,
-                            execution_mode=cfg.get('execution_mode', 'docker'))))
+                            execution_mode=cfg.get('execution_mode', 'docker'),
+                            cfg=cfg)))
     watchdog = asyncio.create_task(_watch_cancel(run_id, cancel_event, active_inference))
     client: httpx.AsyncClient | None = None
     tokenizer_client: httpx.AsyncClient | None = None

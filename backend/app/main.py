@@ -1,10 +1,12 @@
 """DecompileEval MVP REST API, intentionally single-user and development-only."""
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from collections import defaultdict, Counter
 from pathlib import Path
 from typing import Any
 import hashlib
 import json
+import re
 import asyncio
 import threading
 import time
@@ -30,7 +32,8 @@ from . import deployments as deploy_service
 from . import gpu as gpu_service
 from .deployments import DeploymentError
 from .edit_sim import backfill_edit_similarity
-from .host_sandbox import host_toolchain
+from .host_sandbox import (host_toolchain, available_toolchains,
+                           resolve_toolchain)
 
 EXCLUDED={'INFRA_ERROR','INFERENCE_ERROR','ORACLE_ERROR','INVALID_BENCHMARK'}
 # Rows that exist before the sample reaches a final state are never counted in
@@ -60,7 +63,7 @@ async def lifespan(app: FastAPI):
     finally:
         gpu_service.stop_monitor()
 
-app=FastAPI(title='DecompileEval MVP', version='0.6.0', lifespan=lifespan)
+app=FastAPI(title='DecompileEval MVP', version='0.7.0', lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=CORS_ORIGINS,allow_credentials=False,
                    allow_methods=['*'],allow_headers=['*'])
 
@@ -137,7 +140,7 @@ def attach_vllm_metrics(progress: dict, model, cfg: dict) -> dict:
 def _is_exebench(obj:dict) -> bool:
     protocol=str(obj.get('test_protocol') or '').lower()
     return (protocol.startswith('exebench') or
-            bool(obj.get('test_wrapper') or obj.get('real_exe_wrapper')) or
+            bool(obj.get('test_wrapper') or obj.get('real_exe_wrapper') or obj.get('wrapper')) or
             'testcases' in obj)
 
 
@@ -152,79 +155,117 @@ def validate_sample(obj:dict, n:int):
     if not (1<=len(sid)<=160):
         raise ValueError(f'Line {n}: invalid sample_id')
     if not isinstance(obj['assembly'],str) or not obj['assembly'].strip():
-        raise ValueError(f'Line {n}: assembly must be nonempty text')
+        raise ValueError(f'Line {n}: sample {sid}: assembly must be nonempty text')
     if not isinstance(obj['reference_source'],str):
-        raise ValueError(f'Line {n}: reference_source must be a string')
-    if len(obj['assembly'])>250000 or len(obj['reference_source'])>250000:
-        raise ValueError(f'Line {n}: source/assembly is too long')
+        raise ValueError(f'Line {n}: sample {sid}: reference_source must be a string')
+    for field, value in (('assembly', obj['assembly']), ('reference_source', obj['reference_source'])):
+        if len(value) > 2_000_000:
+            raise ValueError(f'Line {n}: sample {sid}: {field} exceeds 2,000,000 characters')
     opt=str(obj.get('optimization','O0'))
     if opt not in ('O0','O1','O2','O3','Os','Ofast'):
-        raise ValueError(f'Line {n}: invalid optimization {opt}')
+        raise ValueError(f'Line {n}: sample {sid}: invalid optimization {opt}')
     lang=str(obj.get('language','c')).lower()
     if lang not in ('c','cpp'):
-        raise ValueError(f'Line {n}: only C/C++ supported')
+        raise ValueError(f'Line {n}: sample {sid}: only C/C++ supported')
 
     from .exebench import normalize_tests
     exebench=_is_exebench(obj)
     if exebench:
         raw_tests=obj.get('tests') if 'tests' in obj else obj.get('testcases')
-        tests=normalize_tests(raw_tests)
-        if not tests:
-            raise ValueError(f'Line {n}: ExeBench tests/testcases must contain input and expected_output')
-        wrapper=obj.get('test_wrapper') or obj.get('real_exe_wrapper') or ''
+        try:
+            tests=normalize_tests(raw_tests)
+        except (TypeError,ValueError) as exc:
+            raise ValueError(f'Line {n}: sample {sid}: {exc}') from exc
+        wrapper=obj.get('test_wrapper') or obj.get('real_exe_wrapper') or obj.get('wrapper') or ''
         if not isinstance(wrapper,str) or not wrapper.strip():
-            raise ValueError(f'Line {n}: ExeBench test_wrapper/real_exe_wrapper is required')
-        iospec=obj.get('real_iospec') or {}
+            raise ValueError(f'Line {n}: sample {sid}: test_wrapper/real_exe_wrapper/wrapper is required')
+        if len(wrapper) > 2_000_000:
+            raise ValueError(f'Line {n}: sample {sid}: wrapper exceeds 2,000,000 characters')
+        iospec=obj.get('real_iospec')
+        if iospec is None: iospec=obj.get('iospec')
+        iospec={} if iospec is None else iospec
         try:
             iospec_text=json.dumps(iospec,ensure_ascii=False)
         except (TypeError,ValueError) as exc:
-            raise ValueError(f'Line {n}: real_iospec is not JSON-serializable: {exc}')
-        metadata=obj.get('metadata') or {
-            k:obj[k] for k in ('source_path','source_ref','origin','assembly_target',
-                               'assembly_origin','signature','func_head',
-                               'real_io_pairs_are_trivial')
-            if k in obj}
-        try:
-            metadata_text=json.dumps(metadata,ensure_ascii=False)
-        except (TypeError,ValueError) as exc:
-            raise ValueError(f'Line {n}: metadata is not JSON-serializable: {exc}')
+            raise ValueError(f'Line {n}: sample {sid}: real_iospec/iospec is not JSON-serializable: {exc}') from exc
         protocol='exebench_io'
         normalized_tests=tests
     else:
         tests=obj.get('tests')
         if not isinstance(tests,list) or not 1<=len(tests)<=50:
-            raise ValueError(f'Line {n}: tests must contain 1–50 cases')
+            raise ValueError(f'Line {n}: sample {sid}: tests must contain 1–50 cases')
         normalized=[]
         for i,t in enumerate(tests):
             if isinstance(t,str):t={'name':f'case_{i+1}','code':t}
             if not isinstance(t,dict):
-                raise ValueError(f'Line {n}: invalid test case {i+1}')
+                raise ValueError(f'Line {n}: sample {sid}: test case {i+1} must be an object')
             field = 'program' if 'program' in t else 'code'
             if not isinstance(t.get(field),str) or not t[field].strip():
-                raise ValueError(f'Line {n}: test case {i+1} must have code or program')
-            if len(t[field])>150000:
-                raise ValueError(f'Line {n}: test case {i+1} too long')
+                raise ValueError(f'Line {n}: sample {sid}: test case {i+1} must have code or program')
+            if len(t[field])>2_000_000:
+                raise ValueError(f'Line {n}: sample {sid}: test case {i+1} exceeds 2,000,000 characters')
             normalized.append({'name':str(t.get('name',f'case_{i+1}'))[:100], field:t[field]})
         protocol=str(obj.get('test_protocol') or '')
-        wrapper=''
-        iospec_text=''
-        metadata_text=''
+        wrapper=obj.get('test_wrapper') or obj.get('real_exe_wrapper') or obj.get('wrapper') or ''
+        iospec=obj.get('real_iospec')
+        if iospec is None: iospec=obj.get('iospec')
+        iospec={} if iospec is None else iospec
+        try: iospec_text=json.dumps(iospec,ensure_ascii=False)
+        except (TypeError,ValueError): iospec_text='{}'
         normalized_tests=normalized
+    deps=str(obj.get('dependencies',''))
+    if len(deps)>2_000_000:
+        raise ValueError(f'Line {n}: sample {sid}: dependencies exceed 2,000,000 characters')
+    metadata_keys=(
+        'dataset','test_protocol','compiler','optimization','architecture','language',
+        'native_compiler_version','native_compiler_command','test_compiler',
+        'test_compiler_command','test_compiler_version','test_optimization',
+        'test_build_mode','test_config','assembly_profile','assembly_mode',
+        'assembly_emission','assembly_compile_command','assembly_relocations',
+        'assembly_source_context','assembly_dummy_case','assembly_dummy_sha256',
+        'assembly_dummy_context_count','function_name','function_signature',
+        'source_path','source_ref','origin','metadata',
+    )
+    metadata={k:obj[k] for k in metadata_keys if k in obj}
+    try:
+        metadata_text=json.dumps(metadata,ensure_ascii=False)
+    except (TypeError,ValueError) as exc:
+        raise ValueError(f'Line {n}: sample {sid}: metadata is not JSON-serializable: {exc}') from exc
+    if len(metadata_text)>2_000_000:
+        raise ValueError(f'Line {n}: sample {sid}: metadata exceeds 2,000,000 characters')
+    test_config=obj.get('test_config') or {}
+    try: test_config_text=json.dumps(test_config,ensure_ascii=False)
+    except (TypeError,ValueError): test_config_text='{}'
+    test_compiler=str(obj.get('test_compiler') or '')
+    test_compiler_version=str(obj.get('test_compiler_version') or '')
+    if not test_compiler_version and test_compiler:
+        m=re.search(r'(\d+\.\d+(?:\.\d+)?)',test_compiler)
+        if m: test_compiler_version=m.group(1)
     return {
       'sample_key':sid, 'problem_id':str(obj.get('problem_id',sid))[:160],
       'optimization':opt,'compiler':str(obj.get('compiler','gcc'))[:40],
       'architecture':str(obj.get('architecture','x86_64'))[:40],
       'language':lang,'assembly':obj['assembly'],
       'reference_source':obj['reference_source'],
-      'dependencies':str(obj.get('dependencies',''))[:150000],
+      'dependencies':deps,
       'tests_json':json.dumps(normalized_tests,ensure_ascii=False),
-      'demo_prediction':str(obj.get('demo_prediction',''))[:250000],
-      'test_protocol':protocol,'test_wrapper':wrapper[:500000],
+      'demo_prediction':str(obj.get('demo_prediction',''))[:500000],
+      'test_protocol':protocol,'test_wrapper':wrapper,
       'real_iospec':iospec_text,'function_name':str(obj.get('function_name',''))[:200],
       'function_signature':str(obj.get('function_signature',''))[:2000],
-      'metadata_json':metadata_text[:200000],
+      'test_compiler':test_compiler[:1000],
+      'test_compiler_version':test_compiler_version[:200],
+      'native_compiler_version':str(obj.get('native_compiler_version',''))[:500],
+      'native_compiler_command':str(obj.get('native_compiler_command',''))[:500],
+      'test_compiler_command':str(obj.get('test_compiler_command',''))[:500],
+      'test_optimization':str(obj.get('test_optimization',opt))[:20],
+      'test_build_mode':str(obj.get('test_build_mode',''))[:100],
+      'test_config_json':test_config_text,
+      'assembly_profile':str(obj.get('assembly_profile',''))[:100],
+      'assembly_mode':str(obj.get('assembly_mode',''))[:100],
+      'assembly_emission':str(obj.get('assembly_emission',''))[:200],
+      'metadata_json':metadata_text,
     }
-
 
 def _read_jsonl(raw:bytes):
     # Dataset imports have no hard byte cap by default.  Operators can opt in
@@ -246,7 +287,7 @@ def _read_jsonl(raw:bytes):
 
 @app.get('/api/health')
 def health():
-    return {'ok':True,'version':'0.6.0','sandbox':'docker-required','pipeline':'async',
+    return {'ok':True,'version':'0.7.0','sandbox':'docker-required','pipeline':'async',
             'allow_host_execution':ALLOW_HOST_EXECUTION}
 
 @app.get('/api/overview')
@@ -267,6 +308,9 @@ def datasets():
         for row in db.execute('''SELECT d.*,COUNT(s.id) AS sample_count,
               GROUP_CONCAT(DISTINCT s.compiler) AS compilers,
               GROUP_CONCAT(DISTINCT s.optimization) AS optimizations,
+              GROUP_CONCAT(DISTINCT s.test_protocol) AS protocols,
+              GROUP_CONCAT(DISTINCT s.test_compiler) AS test_compilers,
+              GROUP_CONCAT(DISTINCT s.native_compiler_version) AS native_versions,
               SUM(CASE WHEN s.test_protocol LIKE 'exebench%' THEN 1 ELSE 0 END) AS exebench_count,
               SUM(CASE WHEN s.oracle_validated=1 THEN 1 ELSE 0 END) AS oracle_validated_count,
               SUM(CASE WHEN s.oracle_validated=0 AND s.test_protocol LIKE 'exebench%' THEN 1 ELSE 0 END) AS oracle_pending_count,
@@ -276,6 +320,9 @@ def datasets():
             item=dict(row)
             item['compilers']=[x for x in (item.get('compilers') or '').split(',') if x]
             item['optimizations']=[x for x in (item.get('optimizations') or '').split(',') if x]
+            item['protocols']=[x for x in (item.get('protocols') or '').split(',') if x]
+            item['test_compilers']=[x for x in (item.get('test_compilers') or '').split(',') if x]
+            item['native_versions']=[x for x in (item.get('native_versions') or '').split(',') if x]
             for key in ('exebench_count','oracle_validated_count','oracle_pending_count','oracle_failed_count'):
                 item[key]=item.get(key) or 0
             rows.append(item)
@@ -387,10 +434,18 @@ async def _import_dataset_source(name:str,version:str,description:str,file:Uploa
             protocols[item['test_protocol'] or 'program'] += 1
         except (UnicodeError,ValueError,TypeError,json.JSONDecodeError) as exc:
             invalid += 1
-            if len(errors)<20: errors.append(str(exc))
-            raise HTTPException(422,{
+            message=str(exc)
+            if len(errors)<20: errors.append(message)
+            m=re.search(r'Line\s+(\d+):\s*(?:sample\s+([^:]+):\s*)?(?:case\s+(\d+):\s*)?(.*)', message)
+            detail={
                 'error':'Invalid dataset row','line':line_no,
-                'total':total,'valid':valid,'invalid':invalid,'errors':errors})
+                'total':total,'valid':valid,'invalid':invalid,'errors':errors,
+                'reason':message,
+            }
+            if m:
+                detail['sample_id']=m.group(2).strip() if m.group(2) else ''
+                detail['case']=int(m.group(3)) if m.group(3) else None
+            raise HTTPException(422,detail)
 
     try:
         while True:
@@ -423,20 +478,34 @@ async def _import_dataset_source(name:str,version:str,description:str,file:Uploa
                                   item['assembly'],item['reference_source'],item['dependencies'],
                                   item['tests_json'],item['demo_prediction'],item['test_protocol'],
                                   item['test_wrapper'],item['real_iospec'],item['function_name'],
-                                  item['function_signature'],item['metadata_json']))
+                                  item['function_signature'],item['test_compiler'],
+                                  item['test_compiler_version'],item['native_compiler_version'],
+                                  item['native_compiler_command'],item['test_compiler_command'],
+                                  item['test_optimization'],item['test_build_mode'],
+                                  item['test_config_json'],item['assembly_profile'],
+                                  item['assembly_mode'],item['assembly_emission'],
+                                  item['metadata_json']))
                     if len(batch)>=500:
                         db.executemany('''INSERT INTO samples
                           (dataset_id,sample_key,problem_id,optimization,compiler,architecture,
                            language,assembly,reference_source,dependencies,tests_json,demo_prediction,
-                           test_protocol,test_wrapper,real_iospec,function_name,function_signature,metadata_json)
-                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',batch)
+                           test_protocol,test_wrapper,real_iospec,function_name,function_signature,
+                           test_compiler,test_compiler_version,native_compiler_version,
+                           native_compiler_command,test_compiler_command,test_optimization,
+                           test_build_mode,test_config_json,assembly_profile,assembly_mode,
+                           assembly_emission,metadata_json)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',batch)
                         batch.clear()
                 if batch:
                     db.executemany('''INSERT INTO samples
                       (dataset_id,sample_key,problem_id,optimization,compiler,architecture,
                        language,assembly,reference_source,dependencies,tests_json,demo_prediction,
-                       test_protocol,test_wrapper,real_iospec,function_name,function_signature,metadata_json)
-                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',batch)
+                       test_protocol,test_wrapper,real_iospec,function_name,function_signature,
+                       test_compiler,test_compiler_version,native_compiler_version,
+                       native_compiler_command,test_compiler_command,test_optimization,
+                       test_build_mode,test_config_json,assembly_profile,assembly_mode,
+                       assembly_emission,metadata_json)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',batch)
         return {'dataset_id':did,'sample_count':valid,'valid':valid,'invalid':invalid,
                 'total':total,'by_compiler':dict(by_compiler),
                 'by_optimization':dict(by_opt),'protocols':dict(protocols)}
@@ -471,7 +540,8 @@ def delete_dataset(dataset_id:int):
 def list_samples(dataset_id:int,limit:int=Query(200,ge=1,le=1000)):
     with connect() as db:
         required(db,'datasets',dataset_id)
-        return [dict(x) for x in db.execute('''SELECT id,sample_key,problem_id,optimization,compiler,architecture,language
+        return [dict(x) for x in db.execute('''SELECT id,sample_key,problem_id,optimization,compiler,architecture,language,
+                          test_protocol,test_compiler,native_compiler_version,test_optimization
                    FROM samples WHERE dataset_id=? ORDER BY id LIMIT ?''',(dataset_id,limit))]
 
 @app.get('/api/samples/{sample_id}')
@@ -566,15 +636,19 @@ def _validate_execution_mode(body, dataset):
             raise HTTPException(403,'Host execution is disabled by DEC_EVAL_ALLOW_HOST_EXECUTION')
         if not getattr(body, 'host_execution_ack', False):
             raise HTTPException(422,'Host execution requires host_execution_ack=true')
-        with connect() as db:
-            exebench=db.execute("SELECT COUNT(*) FROM samples WHERE dataset_id=? "
-                                "AND test_protocol LIKE 'exebench%'",(dataset['id'],)).fetchone()[0]
-        if exebench:
-            raise HTTPException(422,'ExeBench datasets require the Docker execution mode')
+        try:
+            if getattr(body,'toolchain','auto') not in (None,'','auto'):
+                resolve_toolchain(body.toolchain, kind='cc')
+            if getattr(body,'wrapper_toolchain','auto') not in (None,'','auto'):
+                resolve_toolchain(body.wrapper_toolchain, kind='cxx')
+        except ValueError as exc:
+            raise HTTPException(422,str(exc))
         toolchain=host_toolchain()
         if not toolchain['available']:
             raise HTTPException(503,'Host compiler is unavailable: ' +
                                 (toolchain['cc'].get('error') or toolchain['cxx'].get('error') or 'unknown'))
+        toolchain['selected_toolchain']=getattr(body,'toolchain','auto') or 'auto'
+        toolchain['selected_wrapper_toolchain']=getattr(body,'wrapper_toolchain','auto') or 'auto'
         return toolchain
     return None
 
@@ -582,6 +656,11 @@ def _validate_execution_mode(body, dataset):
 @app.get('/api/host-toolchain')
 def get_host_toolchain():
     return host_toolchain()
+
+
+@app.get('/api/toolchains')
+def get_toolchains():
+    return {'toolchains':available_toolchains()}
 
 
 @app.post('/api/runs',status_code=201)
@@ -619,7 +698,9 @@ def create_run(body:RunCreate):
     return {'run_id':rid,'status':'queued','total':len(samples)}
 
 @app.post('/api/runs/offline',status_code=201)
-async def import_offline_run(dataset_id:int=Form(...),name:str=Form('Offline predictions'),file:UploadFile=File(...)):
+async def import_offline_run(dataset_id:int=Form(...),name:str=Form('Offline predictions'),file:UploadFile=File(...),
+                             execution_mode:str=Form('docker'),host_execution_ack:bool=Form(False),
+                             toolchain:str=Form('auto'),wrapper_toolchain:str=Form('auto')):
     """JSONL rows: {\"sample_id\":\"...\",\"prediction\":\"int f(...) {...}\"}."""
     raw=await file.read(MAX_UPLOAD_BYTES+1)
     if len(raw)>MAX_UPLOAD_BYTES:
@@ -645,9 +726,14 @@ async def import_offline_run(dataset_id:int=Form(...),name:str=Form('Offline pre
             raise HTTPException(422,'Some sample_id values are not present in the selected dataset')
         if set(mapping)!=allowed:
             raise HTTPException(422,f'Offline file must cover all dataset samples ({len(allowed)} expected, {len(mapping)} supplied)')
+        host_snapshot=_validate_execution_mode(SimpleNamespace(
+            execution_mode=execution_mode,host_execution_ack=host_execution_ack,
+            toolchain=toolchain,wrapper_toolchain=wrapper_toolchain),dataset)
         mid=db.execute('INSERT INTO models(name,kind,created_at) VALUES(?,?,?)',
                        (name.strip()[:100] or 'Offline predictions','offline',now())).lastrowid
         cfg={'dataset_id':dataset_id,'model_id':mid,'optimizations':['O0','O1','O2','O3','Os','Ofast'],
+             'execution_mode':execution_mode,'host_execution_ack':host_execution_ack,
+             'toolchain':toolchain,'wrapper_toolchain':wrapper_toolchain,
              'sample_limit':0,'prompt_template':'offline predictions','temperature':0,'max_tokens':1024,
              'inference_concurrency':1,'compile_concurrency':COMPILE_CONCURRENCY,
              'generation_mode':'online','batch_size':0,'max_model_len':MAX_MODEL_LEN,
@@ -659,6 +745,8 @@ async def import_offline_run(dataset_id:int=Form(...),name:str=Form('Offline pre
         path=file_dir/f'run_{rid}.json'
         path.write_text(json.dumps(mapping,ensure_ascii=False),encoding='utf-8')
         cfg['offline_file']=str(path)
+        if host_snapshot:
+            cfg['host_toolchain']=host_snapshot
         db.execute('UPDATE runs SET config_json=? WHERE id=?',(json.dumps(cfg),rid))
     submit_run(rid)
     return {'run_id':rid,'status':'queued','total':len(samples)}
@@ -772,7 +860,10 @@ def reference_check(dataset_id:int,body:ReferenceCheckCreate|None=None):
         samples=_select_samples(db,dataset_id,body.optimizations,body.sample_limit)
         if not samples:
             raise HTTPException(422,'No samples match the selected conditions')
+        host_snapshot=_validate_execution_mode(body,dataset)
         cfg={'dataset_id':dataset_id,'model_id':mid,'optimizations':body.optimizations,
+             'execution_mode':body.execution_mode,'host_execution_ack':body.host_execution_ack,
+             'toolchain':body.toolchain,'wrapper_toolchain':body.wrapper_toolchain,
              'sample_limit':body.sample_limit,
              'prompt_template':'reference source (no model call)','temperature':0,'max_tokens':128,
              'inference_concurrency':1,
@@ -782,6 +873,8 @@ def reference_check(dataset_id:int,body:ReferenceCheckCreate|None=None):
              'generation_mode':'online','batch_size':0,'max_model_len':MAX_MODEL_LEN,
              'dataset_hash':dataset['source_hash'],'dataset_version':dataset['version'],
              'reference':True}
+        if host_snapshot:
+            cfg['host_toolchain']=host_snapshot
         rid=db.execute('INSERT INTO runs(dataset_id,model_id,status,total,config_json,created_at) '
                        'VALUES(?,?,?,?,?,?)',(dataset_id,mid,'queued',len(samples),
                                               json.dumps(cfg,ensure_ascii=False),now())).lastrowid
@@ -922,6 +1015,8 @@ def summarize(rows:list[dict]):
             'edit_similarity':edit_similarity,
             'edit_similarity_samples':len(edit_values),
             'tcp':tcp,'tcp_micro':tcp_micro,'tcp_macro':tcp_macro,
+            'native_compile_pass':sum(x.get('native_compile_ok')==1 for x in eligible),
+            'wrapper_compile_pass':sum(x.get('wrapper_compile_ok')==1 for x in eligible),
             'compile_pass':cp,'re_pass':re,'test_pass':tp,'test_total':tt,
             'cases_declared':case_declared,'cases_total':case_total,
             'cases_passed':case_passed,'diagnosed_samples':diagnosed_samples,
@@ -950,7 +1045,7 @@ def get_run(run_id:int):
         run=dict(required(db,'runs',run_id))
         run['config']=json.loads(run.pop('config_json'))
         rows=[dict(x) for x in db.execute('''SELECT r.id,r.sample_id,r.status,r.compile_success,
-            r.source_compile_ok,r.compile_stage,r.edit_similarity,
+            r.source_compile_ok,r.native_compile_ok,r.wrapper_compile_ok,r.compile_stage,r.edit_similarity,
             r.tests_passed,r.tests_total,r.inference_ms,r.compile_ms,r.test_ms,
             r.sandbox_ms,r.latency_ms,
             r.prompt_tokens,r.completion_tokens,r.error,

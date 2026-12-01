@@ -28,9 +28,11 @@ const serverFiles = ref([])
 const serverDirs = ref([])
 const serverFile = ref('')
 const hostToolchain = ref(null)
+const toolchains = ref({cc:[],cxx:[]})
+const sampleDetail = ref(null)
 const modelForm = ref({name:'',kind:'openai',base_url:'http://127.0.0.1:8001/v1',api_model:'',api_mode:'completion',api_key_env:'',system_prompt:'You are an expert binary decompiler. Output only valid C source code.'})
-const runForm = ref({dataset_id:null,model_id:null,optimizations:['O0','O1','O2','O3'],sample_limit:0,max_tokens:1024,temperature:0,inference_concurrency:0,compile_concurrency:64,generation_mode:'online',execution_mode:'docker',host_execution_ack:false,model_path:'',batch_size:32,prompt_template:'# This is the assembly code:\n{assembly}\n# What is the source code?\n'})
-const offlineForm = ref({dataset_id:null,name:'离线结果导入'})
+const runForm = ref({dataset_id:null,model_id:null,optimizations:['O0','O1','O2','O3'],sample_limit:0,max_tokens:1024,temperature:0,inference_concurrency:0,compile_concurrency:64,generation_mode:'online',execution_mode:'docker',host_execution_ack:false,toolchain:'auto',wrapper_toolchain:'auto',model_path:'',batch_size:32,prompt_template:'# This is the assembly code:\n{assembly}\n# What is the source code?\n'})
+const offlineForm = ref({dataset_id:null,name:'离线结果导入',execution_mode:'docker',host_execution_ack:false,toolchain:'auto',wrapper_toolchain:'auto'})
 const deployments = ref([])
 const gpuData = ref({available:false,error:'',devices:[],sampled_at:''})
 const deployLogs = ref(null)
@@ -116,6 +118,7 @@ function setPage(p){
 async function showDataset(d) {
   await safely(async()=>{
     selectedDataset.value=d
+    sampleDetail.value=null
     datasetSamples.value=await request(`/datasets/${d.id}/samples`)
     setPage('datasets')
   })
@@ -135,6 +138,15 @@ function setExecutionMode(mode) {
 function setImportMode(mode) {
   importMode.value=mode
   if(mode==='server' && !serverFiles.value.length) loadServerFiles()
+}
+async function loadToolchains() {
+  try {
+    const r=await request('/toolchains'); const all=Object.values(r.toolchains||{})
+    toolchains.value={cc:all.filter(t=>t.available && !t.name.includes('++')),cxx:all.filter(t=>t.available && t.name.includes('++'))}
+  } catch(e) { toolchains.value={cc:[],cxx:[]} }
+}
+async function showSample(s) {
+  await safely(async()=>{ sampleDetail.value=await request(`/samples/${s.id}`) })
 }
 async function loadHostToolchain() {
   try { hostToolchain.value=await request('/host-toolchain') }
@@ -218,6 +230,10 @@ async function offlineRun() {
     fd.append('file',offlineFile.value)
     fd.append('dataset_id',offlineForm.value.dataset_id)
     fd.append('name',offlineForm.value.name)
+    fd.append('execution_mode',offlineForm.value.execution_mode)
+    fd.append('host_execution_ack',offlineForm.value.host_execution_ack?'true':'false')
+    fd.append('toolchain',offlineForm.value.toolchain)
+    fd.append('wrapper_toolchain',offlineForm.value.wrapper_toolchain)
     const created=await request('/runs/offline',{method:'POST',body:fd})
     await refresh();await loadRun(created.run_id)
     active.value='runs';message.value=`离线评测任务 #${created.run_id} 已创建`
@@ -287,10 +303,11 @@ async function runAction(id,action) {
     message.value=action==='retry'?'任务已重新排队':'已提交停止请求'
   })
 }
-async function referenceCheck(d) {
-  if(!window.confirm(`对「${d.name}」的参考源码执行同一套 Docker 编译/测试（O0–O3，全部样本）？\n这会创建一个独立的参考基线任务，可能耗时较长。`))return
+async function referenceCheck(d,mode='docker') {
+  const env=mode==='host'?'宿主机工具链（无 Docker 隔离）':'Docker'
+  if(!window.confirm(`对「${d.name}」的参考源码执行同一套 ${env} 编译/测试（O0–O3，全部样本）？\n这会创建一个独立的参考基线任务，可能耗时较长。`))return
   await safely(async()=>{
-    const created=await request(`/datasets/${d.id}/reference-check`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({optimizations:['O0','O1','O2','O3'],sample_limit:0})})
+    const created=await request(`/datasets/${d.id}/reference-check`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({optimizations:['O0','O1','O2','O3'],sample_limit:0,execution_mode:mode,host_execution_ack:mode==='host',toolchain:'auto',wrapper_toolchain:'auto'})})
     await refresh();await loadRun(created.run_id);active.value='runs'
     message.value=`参考源码基线任务 #${created.run_id} 已创建（失败表示数据集/环境问题）`
   })
@@ -418,6 +435,7 @@ onMounted(async()=>{
   await safely(refresh)
   if(active.value==='deploy'){await loadDeployments();await loadGpu()}
   loadHostToolchain()
+  loadToolchains()
   poller=setInterval(async()=>{
     try {
       if(runs.value.some(r=>isActiveRun(r.status)) || active.value==='overview'){
@@ -456,7 +474,7 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
     </aside>
 
     <main class="main">
-      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{titles[active]}}</div><div class="topright"><span class="pill soft">v0.6 · 部署与监控</span><span class="avatar">DE</span></div></header>
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{titles[active]}}</div><div class="topright"><span class="pill soft">v0.7 · V5.1 双编译器</span><span class="avatar">DE</span></div></header>
       <section class="content">
         <div v-if="error" class="notice error"><strong>操作失败</strong>　{{error}}<button @click="error=''">×</button></div>
         <div v-if="message" class="notice success">{{message}}<button @click="message=''">×</button></div>
@@ -486,9 +504,23 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
           <div class="heading-row"><div><span class="eyebrow">DATASETS</span><h1>数据集管理</h1><p>导入统一 JSONL 格式的反编译基准样本。</p></div></div>
           <div class="two-columns col-left-wide">
             <div class="panel"><div class="panel-head"><div><h2>已导入数据集</h2><p>点击查看样本列表</p></div></div>
-              <div class="dataset-cards"><button v-for="d in datasets" :key="d.id" class="dataset-item" :class="{selected:selectedDataset?.id===d.id}" @click="showDataset(d)"><span class="dataset-symbol">▤</span><span class="dataset-info"><strong>{{d.name}}</strong><small>{{d.version}} · {{d.description}}</small><small v-if="d.exebench_count">ExeBench · {{d.compilers.join('/')}} · {{d.optimizations.join('/')}} · Oracle {{d.oracle_validated_count}}/{{d.exebench_count}}（失败 {{d.oracle_failed_count}}）</small><small v-else>{{d.sample_count}} 个样本</small></span><span class="right-count">{{d.sample_count}}<small>样本</small></span></button></div>
-              <div v-if="selectedDataset" class="dataset-actions"><button class="secondary" :disabled="loading" @click="referenceCheck(selectedDataset)">验证参考源码（同一沙箱）</button><button v-if="selectedDataset.exebench_count" class="secondary" :disabled="loading" @click="exebenchOracle(selectedDataset)">验证 ExeBench Oracle</button><button class="ghost danger" :disabled="loading" @click="deleteDataset(selectedDataset)">删除数据集</button><span class="tip">结果保存为独立任务；参考源码失败说明数据集/环境有问题，不用于提高模型 RE。已有任务的数据集需先删除任务。</span></div>
-              <template v-if="selectedDataset"><div class="subheading">{{selectedDataset.name}} · 样本预览</div><div class="table-wrap"><table><thead><tr><th>样本 ID</th><th>问题</th><th>优化</th><th>编译器</th></tr></thead><tbody><tr v-for="s in datasetSamples" :key="s.id"><td class="mono">{{s.sample_key}}</td><td>{{s.problem_id}}</td><td><span class="pill">{{s.optimization}}</span></td><td>{{s.compiler}}</td></tr></tbody></table></div></template>
+              <div class="dataset-cards"><button v-for="d in datasets" :key="d.id" class="dataset-item" :class="{selected:selectedDataset?.id===d.id}" @click="showDataset(d)"><span class="dataset-symbol">▤</span><span class="dataset-info"><strong>{{d.name}}</strong><small>{{d.version}} · {{d.description}}</small><small v-if="d.exebench_count">ExeBench · {{(d.protocols||[]).join('/')}} · {{d.compilers.join('/')}} · {{d.optimizations.join('/')}} · Oracle {{d.oracle_validated_count}}/{{d.exebench_count}}（失败 {{d.oracle_failed_count}}）</small>
+                    <small v-if="d.test_compilers?.length">Wrapper: {{d.test_compilers.slice(0,2).join(' / ')}}</small>
+                    <small v-if="d.native_versions?.length">Native: {{d.native_versions.slice(0,2).join(' / ')}}</small><small v-else>{{d.sample_count}} 个样本</small></span><span class="right-count">{{d.sample_count}}<small>样本</small></span></button></div>
+              <div v-if="selectedDataset" class="dataset-actions"><button class="secondary" :disabled="loading" @click="referenceCheck(selectedDataset)">验证参考源码（Docker）</button><button class="secondary" :disabled="loading" @click="referenceCheck(selectedDataset,'host')">验证参考源码（宿主机）</button><button v-if="selectedDataset.exebench_count" class="secondary" :disabled="loading" @click="exebenchOracle(selectedDataset)">验证 ExeBench Oracle</button><button class="ghost danger" :disabled="loading" @click="deleteDataset(selectedDataset)">删除数据集</button><span class="tip">结果保存为独立任务；参考源码失败说明数据集/环境有问题，不用于提高模型 RE。已有任务的数据集需先删除任务。</span></div>
+              <template v-if="selectedDataset"><div class="subheading">{{selectedDataset.name}} · 样本预览</div><div class="table-wrap"><table><thead><tr><th>样本 ID</th><th>问题</th><th>优化</th><th>编译器</th><th>测试协议</th><th></th></tr></thead><tbody><tr v-for="s in datasetSamples" :key="s.id" @click="showSample(s)"><td class="mono">{{s.sample_key}}</td><td>{{s.problem_id}}</td><td><span class="pill">{{s.optimization}}</span></td><td>{{s.compiler}}</td><td><span class="pill">{{s.test_protocol || 'c_harness'}}</span></td><td><button class="ghost" @click.stop="showSample(s)">详情 →</button></td></tr></tbody></table>
+                  <div v-if="sampleDetail" class="panel" style="margin-top:12px">
+                    <div class="panel-head"><div><h2>{{sampleDetail.sample_key}}</h2><p>{{sampleDetail.problem_id}} · {{sampleDetail.test_protocol}} · {{sampleDetail.native_compiler_version || sampleDetail.compiler}}</p></div><button class="secondary" @click="sampleDetail=null">关闭</button></div>
+                    <div class="progress-meta">
+                      <span>优化 <b>{{sampleDetail.optimization}}</b></span><span>测试优化 <b>{{sampleDetail.test_optimization || '—'}}</b></span>
+                      <span>测试编译器 <b>{{sampleDetail.test_compiler || '—'}}</b></span><span>Wrapper <b>{{sampleDetail.test_wrapper ? '有' : '—'}}</b></span>
+                      <span>Assembly <b>{{sampleDetail.assembly_mode || '—'}} / {{sampleDetail.assembly_profile || '—'}} / {{sampleDetail.assembly_emission || '—'}}</b></span>
+                      <span>Test config <b class="mono">{{sampleDetail.test_config_json || '—'}}</b></span>
+                    </div>
+                    <h3>Wrapper</h3><pre class="code-block">{{ sampleDetail.test_wrapper || '（无）' }}</pre>
+                    <h3>I/O 测试</h3><pre class="code-block">{{ JSON.stringify(sampleDetail.tests, null, 2) }}</pre>
+                    <h3>Dependencies</h3><pre class="code-block">{{ sampleDetail.dependencies || '（无）' }}</pre>
+                  </div></div></template>
             </div>
             <div class="panel form-panel"><div class="panel-head"><div><h2>导入 JSONL</h2><p>包含汇编、参考源码和测试用例</p></div></div>
               <label>数据集名称<input v-model="datasetForm.name" placeholder="HumanEval-Decompile" /></label>
@@ -616,6 +648,10 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
                 <span>本地 G++：<b>{{hostToolchain?.cxx_version || hostToolchain?.cxx?.error || '检测中…'}}</b></span>
                 <span v-if="hostToolchain && !hostToolchain.available" class="danger-text">宿主机编译器不可用</span>
               </div>
+              <div v-if="runForm.execution_mode==='host'" class="two-inputs">
+                <label>原生 C 工具链<select v-model="runForm.toolchain"><option value="auto">自动（按样本）</option><option v-for="t in toolchains.cc" :key="t.name" :value="t.name">{{t.name}} · {{t.version}}</option></select></label>
+                <label>Wrapper C++ 工具链<select v-model="runForm.wrapper_toolchain"><option value="auto">自动（按样本）</option><option v-for="t in toolchains.cxx" :key="t.name" :value="t.name">{{t.name}} · {{t.version}}</option></select></label>
+              </div>
               <label v-if="runForm.execution_mode==='host'" class="check"><input v-model="runForm.host_execution_ack" type="checkbox" /> 我确认在宿主机执行不可信代码，风险自负</label>
               <p v-if="runForm.execution_mode==='host'" class="notice error">宿主机模式跳过 Docker 隔离和网络隔离，仅适用于可信本地环境。宿主机编译器版本会记录到任务配置中。</p>
               <template v-if="runForm.generation_mode==='offline_batch'">
@@ -634,6 +670,12 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
               <label>评测数据集<select v-model.number="offlineForm.dataset_id"><option v-for="d in datasets" :value="d.id" :key="d.id">{{d.name}}</option></select></label>
               <label>结果组名称<input v-model="offlineForm.name" placeholder="Model-A offline" /></label>
               <label>预测结果 JSONL<input type="file" accept=".jsonl" @change="offlineFile=$event.target.files[0]" /></label>
+              <label>执行环境<select v-model="offlineForm.execution_mode"><option value="docker">Docker 沙箱（默认）</option><option value="host">宿主机（需确认风险）</option></select></label>
+              <div v-if="offlineForm.execution_mode==='host'" class="two-inputs">
+                <label>原生 C 工具链<select v-model="offlineForm.toolchain"><option value="auto">自动</option><option v-for="t in toolchains.cc" :key="t.name" :value="t.name">{{t.name}}</option></select></label>
+                <label>Wrapper C++ 工具链<select v-model="offlineForm.wrapper_toolchain"><option value="auto">自动</option><option v-for="t in toolchains.cxx" :key="t.name" :value="t.name">{{t.name}}</option></select></label>
+              </div>
+              <label v-if="offlineForm.execution_mode==='host'" class="check"><input v-model="offlineForm.host_execution_ack" type="checkbox" /> 我确认在宿主机执行不可信代码</label>
               <div class="code-example"><code v-pre>{"sample_id":"demo_sum_O0",<br> "prediction":"int sum_two(...) {...}"}</code></div>
               <p class="tip">当前版本要求离线文件覆盖所选数据集全部样本，且 sample_id 必须一致。</p>
               <button class="secondary wide" :disabled="loading" @click="offlineRun">导入并执行评测</button>
@@ -708,7 +750,7 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
               <h3>不同优化等级</h3><div class="opt-cards"><div v-for="(item,opt) in selectedRun.by_optimization" :key="opt" class="opt-card"><strong>{{opt}}</strong><small>{{item.evaluated}} 个有效样本</small><div>RC <b>{{percent(item.rc)}}</b></div><div>RE <b>{{percent(item.re)}}</b></div></div></div>
             </div>
             <div class="panel"><div class="panel-head"><div><h2>样本级评测结果</h2><p>点击查看源代码、模型输出、编译和运行日志</p></div></div>
-              <div class="table-wrap"><table><thead><tr><th>样本 ID</th><th>优化</th><th>源码 / 整体编译</th><th>编辑相似度</th><th>官方测试</th><th>诊断用例</th><th>状态</th><th>诊断状态</th><th>耗时(推/编/测)</th><th></th></tr></thead><tbody><tr v-for="x in selectedRun.results" :key="x.id"><td class="mono">{{x.sample_key}}</td><td>{{x.optimization}}</td><td><span :title="'候选函数单独编译（官方 RC）'">{{x.source_compile_ok===null||x.source_compile_ok===undefined?'—':(x.source_compile_ok?'✓':'✕')}}</span><small v-if="x.source_compile_ok!==null&&x.source_compile_ok!==undefined"> / harness {{x.compile_success===null?'—':(x.compile_success?'✓':'✕')}}</small><small v-if="x.compile_stage" class="tip"> ({{x.compile_stage}})</small></td><td>{{x.edit_similarity===null||x.edit_similarity===undefined?'—':percent(x.edit_similarity*100)}}</td><td>{{x.tests_passed}} / {{x.tests_total}}</td><td>{{x.cases_passed||0}} / {{x.cases_total||0}} <small>({{x.cases_declared||0}})</small></td><td><span class="tag" :class="x.status">{{statusText(x.status)}}</span></td><td><span class="tag">{{x.test_case_status || '—'}}</span></td><td>{{x.inference_ms||0}} / {{x.compile_ms||0}} / {{x.test_ms||0}} ms</td><td><button class="ghost" @click="showResult(x.id)">查看 →</button></td></tr><tr v-if="!selectedRun.results.length"><td colspan="10" class="empty">尚无已完成样本</td></tr></tbody></table></div>
+              <div class="table-wrap"><table><thead><tr><th>样本 ID</th><th>优化</th><th>源码 / 整体编译</th><th>编辑相似度</th><th>官方测试</th><th>诊断用例</th><th>状态</th><th>诊断状态</th><th>耗时(推/编/测)</th><th></th></tr></thead><tbody><tr v-for="x in selectedRun.results" :key="x.id"><td class="mono">{{x.sample_key}}</td><td>{{x.optimization}}</td><td><span :title="'候选函数单独编译（官方 RC）'">{{x.source_compile_ok===null||x.source_compile_ok===undefined?'—':(x.source_compile_ok?'✓':'✕')}}</span><small v-if="x.source_compile_ok!==null&&x.source_compile_ok!==undefined"> / harness {{x.compile_success===null?'—':(x.compile_success?'✓':'✕')}}</small><small v-if="x.compile_stage" class="tip"> ({{x.compile_stage}})</small><small v-if="x.native_compile_ok!==null&&x.native_compile_ok!==undefined"> native {{x.native_compile_ok?'✓':'✕'}} · wrapper {{x.wrapper_compile_ok?'✓':'✕'}}</small></td><td>{{x.edit_similarity===null||x.edit_similarity===undefined?'—':percent(x.edit_similarity*100)}}</td><td>{{x.tests_passed}} / {{x.tests_total}}</td><td>{{x.cases_passed||0}} / {{x.cases_total||0}} <small>({{x.cases_declared||0}})</small></td><td><span class="tag" :class="x.status">{{statusText(x.status)}}</span></td><td><span class="tag">{{x.test_case_status || '—'}}</span></td><td>{{x.inference_ms||0}} / {{x.compile_ms||0}} / {{x.test_ms||0}} ms</td><td><button class="ghost" @click="showResult(x.id)">查看 →</button></td></tr><tr v-if="!selectedRun.results.length"><td colspan="10" class="empty">尚无已完成样本</td></tr></tbody></table></div>
             </div>
           </div>
         </template>
@@ -736,6 +778,8 @@ onUnmounted(()=>{clearInterval(poller);clearInterval(progressPoller);clearInterv
         <span>Harness <b>{{selectedResult.harness_mode==='program'?'完整程序（Test 0 = 整套一次执行）':'独立用例'}}</b></span>
         <span>RC 阶段 <b>{{selectedResult.compile_stage || '—'}}</b></span>
         <span>源码编译 <b>{{selectedResult.source_compile_ok===null||selectedResult.source_compile_ok===undefined?'—':(selectedResult.source_compile_ok?'通过':'失败')}}</b></span>
+        <span v-if="selectedResult.native_compile_ok!==null&&selectedResult.native_compile_ok!==undefined">原生 C <b>{{selectedResult.native_compile_ok?'通过':'失败'}}</b> · Wrapper <b>{{selectedResult.wrapper_compile_ok?'通过':'失败'}}</b></span>
+        <span v-if="selectedResult.detail?.runtime?.engine">环境 <b>{{selectedResult.detail.runtime.engine}} · {{selectedResult.detail.runtime.native_compiler || selectedResult.detail.runtime.image || '—'}} / {{selectedResult.detail.runtime.wrapper_compiler || '—'}}</b></span>
         <span>编辑相似度 <b>{{selectedResult.edit_similarity===null||selectedResult.edit_similarity===undefined?'—':percent(selectedResult.edit_similarity*100)}}</b></span>
       </div>
       <div class="modal-meta" v-if="selectedResult.submitted_at || selectedResult.compile_started_at">

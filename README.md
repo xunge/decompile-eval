@@ -1,4 +1,4 @@
-# DecompileEval v0.6 — 大模型反编译并发评测平台
+# DecompileEval v0.7 — V5.1 双编译器与 ExeBench 本地评测平台
 
 > Vue 3 + FastAPI + SQLite + Docker + vLLM（OpenAI 兼容 Completion API）。
 > **v0.5 的核心变化：真实 TCP_micro/TCP_macro（不再把完整 harness 当成 1 个用例）、tree-sitter 逐用例诊断、官方 RE 与诊断用例分离、INFERENCE_CONCURRENCY=0 AUTO 持续投递、COMPILE_CONCURRENCY=64 默认与资源保护。v0.6 增加官方 RC 两阶段编译、vLLM 部署/GPU 监控、Edit Similarity 和 ExeBench 官方 wrapper 评测。**
@@ -8,6 +8,9 @@
 
 ## 一、已实现功能
 
+- **V5.1 兼容导入**：同时接受 `exebench_io`/`exebench_json`，兼容 `test_wrapper`/`real_exe_wrapper`/`wrapper`、`real_iospec`/`iospec`、`tests[].expected_output`/`output`/`expected`；格式错误返回行号、sample_id、用例号和原因，不静默丢样本。
+- **V5.1 元数据**：完整保存 native/test 编译器版本、编译参数、测试优化等级、`test_config`、`assembly_profile`、`assembly_mode`、`assembly_emission` 等。
+- **ExeBench 本地执行**：保留 Docker 默认；宿主机模式使用白名单 GCC 11 / Clang 14 与 G++ 11，分别记录原生 C 编译、官方 Wrapper 编译和逐 I/O 用例结果。
 - **数据集管理**：导入统一 JSONL（默认不限制文件字节数、最多 100000 条样本）；文件来源可选「本地上传」或「服务器文件」，共用同一套校验和流式导入；查看样本与 O0/O1/O2/O3，并删除无评测任务的数据集；支持 C/C++。
 - **模型管理**：OpenAI 兼容接口（vLLM Completion / Chat），API Key 仅从后端环境变量读取。
 - **离线评测**：导入已有 `sample_id` + `prediction`，不重新推理。
@@ -364,7 +367,7 @@ micro 与 macro 相等可以是真实结果，不强制制造差异。
 cd decompile-eval-mvp/backend
 source .venv/bin/activate
 python -m pytest -q
-# 168 passed, 18 skipped（Docker 用例默认跳过）
+# 187 passed, 19 skipped（Docker 用例默认跳过；RUN_DOCKER_TESTS=1 时 19 passed）
 ```
 
 注意：必须用 `python -m pytest`（让 `backend/` 进入 `sys.path`）；直接 `pytest` 可能报 `No module named 'app'`。
@@ -675,4 +678,94 @@ frontend/src/App.vue            Vue 3 工作台（进度/日志/参考基线）
 scripts/                        下载、转换、参考冒烟、推理吞吐基准（bench_inference.py）
 data/import, data/raw           可重建的数据（被 .gitignore 忽略）
 storage/                        SQLite 与离线预测（被忽略）
+```
+
+
+---
+
+## 十九、v0.7：V5.1 导入、双编译器与 ExeBench 本地执行
+
+### 1. 安装与启动
+
+```bash
+cd /home/jiang/projects/decompile-eval-mvp/backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8010 --reload
+```
+
+前端：
+
+```bash
+cd ../frontend
+npm install
+npm run build
+```
+
+### 2. 工具链白名单
+
+默认白名单（存在才可用）：
+
+```text
+gcc-11, g++-11, clang-14, clang++-14, gcc, g++, clang, clang++
+```
+
+环境变量：
+
+```bash
+export DEC_EVAL_ALLOW_HOST_EXECUTION=1
+export DEC_EVAL_TOOLCHAIN_WHITELIST="gcc-11,g++-11,clang-14,clang++-14,gcc,g++,clang,clang++"
+export DEC_EVAL_HOST_CC=gcc-11
+export DEC_EVAL_HOST_CXX=g++-11
+```
+
+上传的 JSONL 只能引用白名单中的编译器命令；不能指定任意可执行文件。`GET /api/toolchains` 返回实际路径和 `--version`。
+
+### 3. V5.1 JSONL 导入示例
+
+```json
+{"sample_id":"exebench_test_real_000000_gcc_O0","problem_id":"exebench_test_real_000000","assembly":"func0:\n ret","reference_source":"int f(void){return 1;}","dependencies":"#include <stdio.h>\n","language":"c","test_protocol":"exebench_json","compiler":"gcc","optimization":"O0","native_compiler_command":"gcc-11","native_compiler_version":"gcc-11 (Ubuntu 11.5.0) 11.5.0","test_compiler_command":"g++-11","test_compiler":"g++-11 (Ubuntu 11.5.0) 11.5.0","test_optimization":"O0","test_build_mode":"official_mixed_cpp","test_config":{"cflags":["-fPIE"],"cxxflags":[],"ldflags":["-pie"],"rel_tol":1e-9,"abs_tol":0.0,"run_timeout":10},"assembly_profile":"attachment","assembly_mode":"linked","wrapper":"extern \"C\" {\n#include \"/tmp/x.c\"\n}\nint main(){return 0;}","iospec":{"typemap":{"x":"int32"}},"tests":[{"input":{"x":1},"output":{"x":2}}]}
+```
+
+兼容旧格式：
+
+```json
+{"sample_id":"legacy","assembly":"ret","reference_source":"int f(void){return 1;}","testcases":[{"input":{"x":1},"output":{"x":1}}],"real_exe_wrapper":"int main(){return 0;}","real_iospec":{}}
+```
+
+HumanEval/MBPP 继续使用：
+
+```json
+{"sample_id":"humaneval_0_O0","assembly":"...","reference_source":"...","tests":[{"name":"upstream_harness","program":"int main(){...}"}]}
+```
+
+导入接口：
+
+```bash
+curl -F "file=@data/import/gcc_clang_c_validated_v5_1/exebench_gcc_11.5.0.jsonl" \
+     -F "name=ExeBench GCC 11.5" -F "version=v5.1" \
+     http://127.0.0.1:8010/api/datasets/import
+```
+
+损坏用例会返回 `line`、`sample_id`、`case`、`reason`，不会部分导入。
+
+### 4. ExeBench 执行语义
+
+- `exebench_io`：原生 C 编译结果和官方 C++ Wrapper 编译结果分开保存；
+- Wrapper 使用样本 `test_optimization`（O0–O3），不再固定 `-O0`；
+- `test_config.cflags/cxxflags/ldflags/rel_tol/abs_tol/run_timeout` 生效；
+- 逐 case 严格比较 JSON 类型、字典键、数组长度、数值和浮点误差；
+- `dummy_funcs` 按内容分组，每组独立临时目录编译；
+- Oracle 签名包含真实编译器版本、测试参数、比较器版本和测试依赖指纹；
+- Docker 仍为默认；宿主机模式必须显式选择并确认风险。
+
+### 5. 测试
+
+```bash
+cd backend
+source .venv/bin/activate
+pytest -q
+RUN_DOCKER_TESTS=1 TMPDIR=$PWD/../storage/.tmp-docker pytest -q tests/test_exebench_docker.py tests/test_docker_integration.py
+cd ../frontend && npm run build
 ```

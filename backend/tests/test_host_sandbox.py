@@ -55,12 +55,46 @@ int main(void){ int x=1; assert(x==0); assert(x==1); assert(x+1==2); return 0; }
     assert sum(1 for c in out.cases if c.get('passed')) == 2
 
 
-def test_host_source_only_rc_survives_harness_compile_failure():
+def test_host_source_only_rc_uses_gnu_source_profile():
     # GNU strdup is accepted in the source-only stage (gnu11), while the full
     # harness is compiled with strict c11 and may reject the implicit declaration.
     src = 'char *func0(char *s){return strdup(s);}'
     harness = '#include <string.h>\nint main(void){ char *p=func0("x"); return p && p[0] == \'x\' ? 0 : 1; }'
     out = evaluate_code_host(src, '', [{'program': harness}], test_timeout=5)
     assert out.source_compile_success is True
-    assert out.compile_success is False
-    assert out.compile_stage == 'harness'
+    assert out.compile_success is True
+    assert out.compile_stage == 'ok'
+
+
+@pytest.mark.parametrize('compiler', ['gcc-11', 'clang-14'])
+@pytest.mark.parametrize('opt', ['O0', 'O1', 'O2', 'O3'])
+def test_host_dual_compiler_and_optimization(compiler, opt):
+    if not shutil.which(compiler):
+        pytest.skip(f'{compiler} not available')
+    out = evaluate_code_host(
+        'int add(int a,int b){return a+b;}', '',
+        [{'program': 'int main(void){return add(2,3)==5?0:1;}'}],
+        compiler=compiler, optimization=opt, test_timeout=5)
+    assert out.status == 'TEST_PASS', out.error
+    assert out.source_compile_success is True and out.compile_success is True
+
+
+def test_host_accepts_whitelisted_absolute_compiler_path():
+    path = shutil.which('gcc-11')
+    if not path:
+        pytest.skip('gcc-11 unavailable')
+    out = evaluate_code_host('int f(void){return 1;}', '',
+                             [{'program': 'int main(void){return f()==1?0:1;}'}],
+                             compiler=path, test_timeout=5)
+    assert out.status == 'TEST_PASS', out.error
+
+
+def test_host_rejects_cxx_only_syntax_in_c_candidate():
+    if not shutil.which('gcc-11'):
+        pytest.skip('gcc-11 unavailable')
+    out = evaluate_code_host(
+        'template <typename T> T f(T x){return x;}', '',
+        [{'program': 'int main(void){return 0;}'}],
+        compiler='gcc-11', test_timeout=5)
+    assert out.status == 'COMPILE_ERROR'
+    assert out.source_compile_success is False

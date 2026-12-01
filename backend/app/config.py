@@ -96,6 +96,11 @@ LOG_LIMIT_BYTES = _env_int('DEC_EVAL_LOG_LIMIT_BYTES', 32 * 1024, 1024, 1024 * 1
 # ---------------------------------------------------------------------------
 # Local vLLM deployment management and GPU monitoring.
 # ---------------------------------------------------------------------------
+_toolchain_env = os.getenv('DEC_EVAL_TOOLCHAIN_WHITELIST', '')
+HOST_TOOLCHAIN_WHITELIST = [x.strip() for x in _toolchain_env.split(',') if x.strip()] or [
+    'gcc-11', 'g++-11', 'clang-14', 'clang++-14',
+    'gcc', 'g++', 'clang', 'clang++',
+]
 HOST_CC = os.getenv('DEC_EVAL_HOST_CC', 'gcc')
 HOST_CXX = os.getenv('DEC_EVAL_HOST_CXX', 'g++')
 ALLOW_HOST_EXECUTION = os.getenv('DEC_EVAL_ALLOW_HOST_EXECUTION', '1').strip().lower() not in ('0', 'false', 'no')

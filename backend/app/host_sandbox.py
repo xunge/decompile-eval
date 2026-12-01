@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .config import (
     COMPILE_TIMEOUT, HOST_CC, HOST_CXX, LOG_LIMIT_BYTES, MAX_SOURCE_CHARS,
-    TEST_TIMEOUT,
+    TEST_TIMEOUT, HOST_TOOLCHAIN_WHITELIST,
 )
 from .sandbox import (EvalOutcome, build_c_file, extract_c, harness_mode,
                       outcome_from_events)
@@ -224,12 +224,55 @@ def _run_diagnostics(diag_source: str, header: str, max_cases: int,
     return events
 
 
+@lru_cache(maxsize=1)
+def available_toolchains() -> dict:
+    """Whitelisted host compiler commands, with real --version output."""
+    out = {}
+    for name in HOST_TOOLCHAIN_WHITELIST:
+        path = shutil.which(name) if not os.path.isabs(name) else name
+        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            out[name] = {'name': name, 'path': path or '', 'available': False,
+                         'version': '', 'error': 'not found'}
+            continue
+        info = _compiler_version(path)
+        out[name] = {'name': name, 'kind': 'cxx' if '++' in name else 'cc', **info}
+    return out
+
+
+def resolve_toolchain(name: str | None, *, kind: str = 'cc') -> dict:
+    """Resolve a whitelisted compiler command; never accept arbitrary uploads."""
+    requested = str(name or '').strip()
+    if not requested:
+        requested = HOST_CXX if kind == 'cxx' else HOST_CC
+    allowed = available_toolchains()
+    if requested not in allowed:
+        # Accept an absolute path only when it is the exact resolved path of a
+        # whitelisted command.  Arbitrary paths from uploaded JSONL are refused.
+        base = os.path.basename(requested)
+        candidate = allowed.get(base)
+        if not (os.path.isabs(requested) and candidate and candidate.get('available')
+                and os.path.realpath(requested) == os.path.realpath(candidate['path'])):
+            default = HOST_CXX if kind == 'cxx' else HOST_CC
+            if requested != default:
+                raise ValueError(f'toolchain {requested!r} is not whitelisted')
+    info = allowed.get(requested)
+    if info is None:
+        base = os.path.basename(requested)
+        info = allowed.get(base) or {'name': requested, **_compiler_version(requested)}
+    if not info.get('available'):
+        raise ValueError(f'toolchain {requested!r} is unavailable: {info.get("error", "")}')
+    return info
+
+
 def evaluate_code_host(prediction: str, dependencies: str, tests: list[dict],
                        language: str = 'c', *,
                        compile_timeout: int = COMPILE_TIMEOUT,
                        test_timeout: int = TEST_TIMEOUT,
                        log_limit: int = LOG_LIMIT_BYTES,
-                       diagnostic: dict | None = None) -> EvalOutcome:
+                       diagnostic: dict | None = None,
+                       compiler: str | None = None,
+                       test_config: dict | None = None,
+                       optimization: str = 'O0') -> EvalOutcome:
     candidate = extract_c(prediction)
     if not candidate:
         return EvalOutcome('MODEL_EMPTY', False, 0, len(tests),
@@ -245,8 +288,18 @@ def evaluate_code_host(prediction: str, dependencies: str, tests: list[dict],
     tmp_root = os.getenv('DEC_EVAL_TMP_DIR') or os.getenv('TMPDIR') or None
     if tmp_root:
         os.makedirs(tmp_root, exist_ok=True)
-    compiler = HOST_CXX if language == 'cpp' else HOST_CC
-    std = '-std=c++17' if language == 'cpp' else '-std=c11'
+    try:
+        compiler_info = resolve_toolchain(compiler, kind='cxx' if language == 'cpp' else 'cc')
+    except ValueError as exc:
+        return EvalOutcome('INFRA_ERROR', None, 0, len(tests), error=str(exc))
+    compiler = compiler_info['path']
+    cfg = test_config or {}
+    cflags = [str(x) for x in cfg.get('cflags', [])]
+    ldflags = [str(x) for x in cfg.get('ldflags', [])]
+    test_timeout = int(cfg.get('run_timeout', test_timeout))
+    compile_timeout = int(cfg.get('compile_timeout', compile_timeout))
+    std = '-std=gnu++17' if language == 'cpp' else '-std=gnu11'
+    opt = optimization if optimization in ('O0','O1','O2','O3') else 'O0'
     with tempfile.TemporaryDirectory(prefix='deceval_host_', dir=tmp_root) as temp:
         src = Path(temp) / ('program.cpp' if language == 'cpp' else 'program.c')
         exe = Path(temp) / 'program'
@@ -274,8 +327,8 @@ def evaluate_code_host(prediction: str, dependencies: str, tests: list[dict],
             '-Wno-error=int-conversion',
         ]
         source_result = _run(
-            [compiler, only_std, *compat, '-O0', '-S', str(only_src),
-             '-o', str(Path(temp) / 'program_only.s'), '-lm'],
+            [compiler, only_std, *compat, f'-{opt}', *cflags, '-UNDEBUG',
+             '-S', str(only_src), '-o', str(Path(temp) / 'program_only.s'), '-lm'],
             temp, compile_timeout)
         source_event = {'type': 'source_compile', **source_result,
                         'duration_ms': source_result.get('duration_ms', 0)}
@@ -287,7 +340,8 @@ def evaluate_code_host(prediction: str, dependencies: str, tests: list[dict],
 
         # Stage 2: full harness compile + execution for RE/TCP.
         compile_result = _run(
-            [compiler, std, '-O0', '-w', str(src), '-o', str(exe), '-lm'],
+            [compiler, std, f'-{opt}', '-UNDEBUG', *cflags, str(src),
+             '-o', str(exe), '-lm', *ldflags],
             temp, compile_timeout)
         compile_event = {'type': 'compile', **compile_result,
                          'duration_ms': compile_result.get('duration_ms', 0)}

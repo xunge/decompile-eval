@@ -59,6 +59,9 @@ class EvalOutcome:
     case_coverage: dict = field(default_factory=dict)
     source_compile_success: bool | None = None
     compile_stage: str = ''
+    native_compile_success: bool | None = None
+    wrapper_compile_success: bool | None = None
+    runtime_detail: dict = field(default_factory=dict)
 
     def detail(self) -> str:
         """Structured payload persisted in results.detail_json."""
@@ -68,6 +71,8 @@ class EvalOutcome:
             'failure_reason': self.failure_reason,
             'compile_stage': self.compile_stage,
             'source_compile_ok': self.source_compile_success,
+            'native_compile_ok': self.native_compile_success,
+            'wrapper_compile_ok': self.wrapper_compile_success,
             'compile': {
                 'exit_code': self.compile_exit_code,
                 'signal': self.compile_signal,
@@ -80,6 +85,7 @@ class EvalOutcome:
             'diagnostic_status': self.diagnostic_status,
             'case_count': len(self.cases),
             'case_coverage': self.case_coverage,
+            'runtime': self.runtime_detail,
         }, ensure_ascii=False, default=str)
 
 

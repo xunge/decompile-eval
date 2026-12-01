@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+import pytest
 from fastapi.testclient import TestClient
 from app.main import app, summarize
 from app.sandbox import EvalOutcome
@@ -434,3 +435,24 @@ def test_host_toolchain_endpoint_reports_gcc_version():
         if data['available']:
             assert data['cc_version']
             assert data['cc']['path']
+
+
+def test_toolchain_whitelist_and_api():
+    from app.host_sandbox import available_toolchains, resolve_toolchain
+    with TestClient(app) as client:
+        data = client.get('/api/toolchains').json()['toolchains']
+        assert 'gcc-11' in data or 'clang-14' in data
+    with pytest.raises(ValueError):
+        resolve_toolchain('/bin/sh', kind='cc')
+
+
+def test_host_run_rejects_non_whitelisted_toolchain(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setattr(main_module, 'ALLOW_HOST_EXECUTION', True)
+    with TestClient(app) as client:
+        ds = client.get('/api/datasets').json()[0]
+        model = client.get('/api/models').json()[0]
+        body = {'dataset_id': ds['id'], 'model_id': model['id'], 'sample_limit': 1,
+                'execution_mode': 'host', 'host_execution_ack': True,
+                'toolchain': '/bin/sh'}
+        assert client.post('/api/runs', json=body).status_code == 422

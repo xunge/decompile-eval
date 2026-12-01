@@ -47,10 +47,16 @@ class RunCreate(_OptimizationMixin):
     compile_concurrency: int | None = Field(default=None, ge=1, le=MAX_COMPILE_CONCURRENCY)
     execution_mode: Literal['docker', 'host'] = 'docker'
     host_execution_ack: bool = False
+    toolchain: str = Field(default='auto', max_length=100)
+    wrapper_toolchain: str = Field(default='auto', max_length=100)
 
 
 class ReferenceCheckCreate(_OptimizationMixin):
     compile_concurrency: int | None = Field(default=None, ge=1, le=MAX_COMPILE_CONCURRENCY)
+    execution_mode: Literal['docker', 'host'] = 'docker'
+    host_execution_ack: bool = False
+    toolchain: str = Field(default='auto', max_length=100)
+    wrapper_toolchain: str = Field(default='auto', max_length=100)
 
 
 class BatchRunCreate(RunCreate):

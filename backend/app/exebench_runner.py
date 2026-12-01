@@ -49,12 +49,26 @@ open('wrapper.cpp', 'w', encoding='utf-8').write(wrapper)
 for variant in variants:
     group = variant['group']
     open('candidate.c', 'w', encoding='utf-8').write(variant['source'])
+    cfg = variant.get('test_config') or {}
+    cflags = [str(x) for x in cfg.get('cflags', [])]
+    cxxflags = [str(x) for x in cfg.get('cxxflags', [])]
+    ldflags = [str(x) for x in cfg.get('ldflags', [])]
+    opt = str(variant.get('test_optimization') or 'O0')
+    native_cmd = [
+        'gcc', '-x', 'c', '-std=gnu11', f'-{variant.get("optimization") or "O0"}',
+        *cflags, '-UNDEBUG', '-c', 'candidate.c', '-o', 'native.o',
+    ]
+    native = run(native_cmd, float(variant['compile_timeout']))
+    emit({'type': 'native_compile', 'group': group, **native})
+    if native.get('spawn_error') or native.get('timed_out') or native.get('returncode') != 0:
+        continue
     compile_cmd = [
-        'g++', '-fpermissive', '-O0', '-w',
+        'g++', '-fpermissive', f'-{opt}', '-UNDEBUG',
+        *cflags, *cxxflags,
         '-I', os.path.join(INPUT, 'include'),
         '-I', os.path.join(INPUT, 'include', 'clib'),
         'wrapper.cpp', os.path.join(INPUT, 'synthesizer.c'),
-        '-o', 'program', '-lm',
+        '-o', 'program', '-lm', *ldflags,
     ]
     compiled = run(compile_cmd, float(variant['compile_timeout']))
     emit({'type': 'compile', 'group': group, **compiled})
